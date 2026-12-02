@@ -1,1 +1,20 @@
-weights
+# Checkpoints and run outputs copied from dragon
+weights/
+*.ckpt
+
+# Downloaded imagery and predictions; the dataset config next to it stays tracked
+local/dataset/windows/
+
+# Written by Lightning and W&B when running locally
+lightning_logs/
+local/config.yaml
+wandb/
+
+# Run logs, mosaics, previews and QGIS projects made from the predictions
+*.log
+*_preview.png
+*.vrt
+*.qml
+*.tif
+*.qgz
+*.qgs

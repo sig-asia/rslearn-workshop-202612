@@ -1,0 +1,186 @@
+# Fine-tune OlmoEarth v1.2 NANO on the "labels" dataset on dragon01 (6x T4)
+# (/home/tkunlamai/olmoEarth/data/datasets/labels).
+# Same as ../model.yaml (BASE on dragon02) except the encoder size, precision, batch,
+# workers and the output layer, so the two runs can be compared.
+#
+# Inputs : sentinel2_l2a (12 bands, uint16) + sentinel1 (vv, vh, float32 RTC linear)
+# Target : label (uint8, nodata 255) -> per-pixel segmentation
+#
+# Required environment variables (set in run_finetune.sh):
+#   DATASET_PATH, MANAGEMENT_DIR, PROJECT_NAME, RUN_NAME, NUM_CLASSES
+#
+# NUM_CLASSES must be (max label value + 1), not counting the 255 nodata value.
+
+model:
+  class_path: rslearn.train.lightning_module.RslearnLightningModule
+  init_args:
+    model:
+      class_path: rslearn.models.singletask.SingleTaskModel
+      init_args:
+        encoder:
+          - class_path: rslearn.models.olmoearth_pretrain.model.OlmoEarth
+            init_args:
+              # Options: OLMOEARTH_V1_2_NANO (128) / _TINY (192) / _SMALL (384) / _BASE (768).
+              # If you change it, also update in_channels below and num_layers in the optimizer.
+              model_id: OLMOEARTH_V1_2_NANO
+              # 1-8; smaller = finer output but slower / more GPU memory.
+              patch_size: 4
+              # The default bfloat16 has no fast attention kernel on T4s, so attention fell back to
+              # building the full token-by-token matrix (a 16 GiB allocation). float16 has one.
+              autocast_dtype: float16
+        decoder:
+          - class_path: rslearn.models.unet.UNetDecoder
+            init_args:
+              in_channels: [[4, 128]]
+              out_channels: ${NUM_CLASSES}
+              conv_layers_per_resolution: 2
+              num_channels: {4: 512, 2: 256, 1: 128}
+          - class_path: rslearn.train.tasks.segmentation.SegmentationHead
+
+    optimizer:
+      class_path: rslearn.models.olmoearth_pretrain.optimizer.LayerDecayAdamW
+      init_args:
+        lr: 0.0001
+        layer_decay_rate: 0.65
+        # Encoder depth: 4 for NANO, 12 for BASE.
+        num_layers: 4
+
+    scheduler:
+      class_path: rslearn.train.scheduler.PlateauScheduler
+      init_args:
+        factor: 0.2
+        patience: 5
+        min_lr: 0
+        cooldown: 5
+
+data:
+  class_path: rslearn.train.data_module.RslearnDataModule
+  init_args:
+    path: ${DATASET_PATH}
+
+    inputs:
+      # Keys must be exactly "sentinel2_l2a" and "sentinel1" for OlmoEarth.
+      sentinel2_l2a:
+        data_type: "raster"
+        layers: ["sentinel2_l2a"]
+        # OlmoEarth band order (differs from the order in the dataset config).
+        bands: ["B02", "B03", "B04", "B08", "B05", "B06", "B07", "B8A", "B11", "B12", "B01", "B09"]
+        passthrough: true
+        dtype: FLOAT32
+      sentinel1:
+        data_type: "raster"
+        layers: ["sentinel1"]
+        bands: ["vv", "vh"]
+        passthrough: true
+        dtype: FLOAT32
+        # Allows windows where Sentinel-1 failed to materialize.
+        required: false
+      targets:
+        data_type: "raster"
+        layers: ["label"]
+        bands: ["label"]
+        dtype: INT32
+        is_target: true
+
+    task:
+      class_path: rslearn.train.tasks.segmentation.SegmentationTask
+      init_args:
+        num_classes: ${NUM_CLASSES}
+        # Pixels with label 255 are ignored in loss and metrics.
+        nodata_value: 255
+        enable_miou_metric: true
+        enable_f1_metric: true
+
+    # Per GPU (16 GB T4). NANO needs far less memory than BASE; across 6 GPUs the effective batch is 48.
+    batch_size: 8
+    # Per GPU process: 6 processes x (5 workers + 1 main) = 36 of dragon01's cores.
+    num_workers: 5
+
+    default_config:
+      transforms:
+        # Planetary Computer S1 RTC is linear intensity -> convert to dB first.
+        - class_path: rslearn.train.transforms.sentinel1.Sentinel1ToDecibels
+          init_args:
+            selectors: ["sentinel1"]
+            skip_missing: true
+        - class_path: rslearn.models.olmoearth_pretrain.norm.OlmoEarthNormalize
+          init_args:
+            band_names:
+              sentinel2_l2a: ["B02", "B03", "B04", "B08", "B05", "B06", "B07", "B8A", "B11", "B12", "B01", "B09"]
+              sentinel1: ["vv", "vh"]
+            skip_missing: true
+
+    train_config:
+      tags:
+        split: "train"
+      transforms:
+        - class_path: rslearn.train.transforms.sentinel1.Sentinel1ToDecibels
+          init_args:
+            selectors: ["sentinel1"]
+            skip_missing: true
+        - class_path: rslearn.models.olmoearth_pretrain.norm.OlmoEarthNormalize
+          init_args:
+            band_names:
+              sentinel2_l2a: ["B02", "B03", "B04", "B08", "B05", "B06", "B07", "B8A", "B11", "B12", "B01", "B09"]
+              sentinel1: ["vv", "vh"]
+            skip_missing: true
+        - class_path: rslearn.train.transforms.flip.Flip
+          init_args:
+            image_selectors:
+              - "sentinel2_l2a"
+              - "sentinel1"
+              - "target/classes"
+              - "target/valid"
+            skip_missing: true
+
+    val_config:
+      tags:
+        split: "val"
+    test_config:
+      tags:
+        split: "val"
+
+    predict_config:
+      groups: ["predict"]
+      load_all_crops: true
+      skip_targets: true
+      crop_size: 128
+      overlap_pixels: 12
+
+trainer:
+  accelerator: gpu
+  devices: auto
+  # OlmoEarth's embeddings for modalities not fed in (and Sentinel-1 when a batch has none) get no gradient.
+  strategy: ddp_find_unused_parameters_true
+  # T4s have no bf16 support.
+  precision: 16-mixed
+  max_epochs: 100
+  # Set to 4 when training on a single GPU, to keep the effective batch near 16.
+  accumulate_grad_batches: 1
+  log_every_n_steps: 10
+  callbacks:
+    # The default Rich progress bar writes nothing to a Slurm log until the run ends; TQDM writes as it goes.
+    - class_path: lightning.pytorch.callbacks.TQDMProgressBar
+      init_args:
+        refresh_rate: 50
+    - class_path: lightning.pytorch.callbacks.LearningRateMonitor
+      init_args:
+        logging_interval: epoch
+    # Saves best (by val mIoU) and last checkpoints into MANAGEMENT_DIR.
+    - class_path: rslearn.train.callbacks.checkpointing.ManagedBestLastCheckpoint
+      init_args:
+        monitor: val_mean_iou
+        mode: max
+    - class_path: rslearn.train.prediction_writer.RslearnWriter
+      init_args:
+        # Separate from BASE's "output" layer so the two runs' predictions don't overwrite each other.
+        output_layer: output_nano
+        merger:
+          class_path: rslearn.train.prediction_writer.RasterMerger
+          init_args:
+            overlap_pixels: 12
+
+# Checkpoint management + W&B logging (set WANDB_MODE=offline to log locally only).
+project_name: ${PROJECT_NAME}
+run_name: ${RUN_NAME}
+management_dir: ${MANAGEMENT_DIR}
